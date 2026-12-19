@@ -31,41 +31,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
     const [loading, setLoading] = useState(true);
 
-    // Load user session on mount
+    // INITIAL_SESSION handles startup. Keep the auth callback synchronous:
+    // another Supabase call inside it can deadlock the client.
     useEffect(() => {
-        // Get initial session
-        supabase.auth.getSession().then(({ data: { session } }) => {
-            setSession(session);
-            setUser(session?.user ?? null);
-            if (session?.user) {
-                loadUserProfile(session.user.id);
-            } else {
-                setLoading(false);
-            }
-        });
+        let active = true;
+        let profileUserId: string | undefined;
+        let profileRun = 0;
+        let timer: number | undefined;
 
-        // Listen for auth changes
         const { data: { subscription } } = supabase.auth.onAuthStateChange(
-            async (_event, session) => {
+            (_event, session) => {
+                if (!active) return;
+                const nextUser = session?.user;
+                const nextId = nextUser?.id;
                 setSession(session);
-                setUser(session?.user ?? null);
+                setUser(nextUser ?? null);
 
-                if (session?.user) {
-                    await loadUserProfile(session.user.id);
-                } else {
+                if (!nextUser || nextId !== profileUserId) {
+                    profileUserId = nextId;
+                    const run = ++profileRun;
+                    window.clearTimeout(timer);
                     setUserProfile(null);
-                    setLoading(false);
+                    setLoading(Boolean(nextUser));
+                    if (nextUser) {
+                        timer = window.setTimeout(() => {
+                            void loadUserProfile(nextUser, () => active && run === profileRun);
+                        }, 0);
+                    }
                 }
             }
         );
 
         return () => {
+            active = false;
+            window.clearTimeout(timer);
             subscription.unsubscribe();
         };
     }, []);
 
     // Load or create user profile
-    async function loadUserProfile(userId: string) {
+    async function loadUserProfile(profileUser: User, isCurrent: () => boolean) {
+        if (!isCurrent()) return;
+        const userId = profileUser.id;
+        const userEmail = profileUser.email || '';
         try {
             // Try to load existing profile
             const { data, error } = await supabase
@@ -74,25 +82,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 .eq('id', userId)
                 .single();
 
+            if (!isCurrent()) return;
             if (error && error.code !== 'PGRST116') { // Not "not found" error
                 console.error('Error loading profile:', error);
+                return;
             }
 
             if (data) {
                 setUserProfile({
                     id: data.id,
                     displayName: data.display_name,
-                    email: user?.email || '',
+                    email: userEmail,
                     avatarUrl: data.avatar_url,
                     role: data.role,
                     createdAt: data.created_at,
                 });
             } else {
                 // Create profile for new user
-                const { data: session } = await supabase.auth.getSession();
-                const userEmail = session?.session?.user?.email || '';
-                const displayName = session?.session?.user?.user_metadata?.display_name
-                    || session?.session?.user?.user_metadata?.full_name
+                const displayName = profileUser.user_metadata?.display_name
+                    || profileUser.user_metadata?.full_name
                     || userEmail.split('@')[0];
 
                 const { data: newProfile, error: createError } = await supabase
@@ -105,6 +113,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                     .select()
                     .single();
 
+                if (!isCurrent()) return;
                 if (createError) {
                     console.error('Error creating profile:', createError);
                 } else if (newProfile) {
@@ -121,7 +130,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         } catch (err) {
             console.error('Error in loadUserProfile:', err);
         } finally {
-            setLoading(false);
+            if (isCurrent()) setLoading(false);
         }
     }
 
